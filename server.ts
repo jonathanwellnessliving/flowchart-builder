@@ -5,7 +5,13 @@ import path from "path";
 import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
 import multer from "multer";
-import { GoogleGenAI } from "@google/genai";
+import mammoth from "mammoth";
+import { createRequire } from "module";
+const require = createRequire(import.meta.url);
+const pdfParse = require("pdf-parse");
+import { buildDiagramTree } from "./src/flowchart/buildDiagramTree.js";
+import { layoutDiagram } from "./src/flowchart/layoutEngine.js";
+import { buildShapePayloads, buildConnectorPayloads } from "./src/flowchart/miroExport.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,40 +73,43 @@ async function startServer() {
         return res.status(400).json({ error: "No file uploaded" });
       }
 
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(500).json({ error: "GEMINI_API_KEY not configured" });
+      if (!process.env.N8N_PARSE_WEBHOOK_URL) {
+        return res.status(500).json({ error: "N8N_PARSE_WEBHOOK_URL not configured" });
       }
 
-      const { mimetype, buffer } = req.file;
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const { originalname, mimetype, buffer } = req.file;
+      const ext = path.extname(originalname).toLowerCase();
 
-      const prompt = `You are a process analyst. Extract flowchart information from the provided document and return ONLY a valid JSON object with this exact structure:
-{
-  "roles": "comma-separated list of job roles or actors involved in the process",
-  "trigger": "what starts or triggers this process",
-  "steps": [
-    { "action": "what happens in this step", "actor": "who performs this step" }
-  ],
-  "end": "what concludes or ends the process"
-}
+      let textContent: string;
 
-Return only the JSON object with no markdown fences, no explanation.`;
+      if (ext === ".docx") {
+        const result = await mammoth.extractRawText({ buffer });
+        textContent = result.value;
+      } else if (ext === ".pdf") {
+        const result = await pdfParse(buffer);
+        textContent = result.text;
+      } else if ([".txt", ".md"].includes(ext)) {
+        textContent = buffer.toString("utf-8");
+      } else {
+        return res.status(400).json({ error: `Unsupported file type: ${ext}. Use .txt, .md, .docx, or .pdf` });
+      }
 
-      const isText = mimetype.startsWith("text/") || mimetype === "application/json";
-
-      const parts = isText
-        ? [{ text: buffer.toString("utf-8") + "\n\n" + prompt }]
-        : [{ inlineData: { mimeType: mimetype, data: buffer.toString("base64") } }, { text: prompt }];
-
-      const response = await ai.models.generateContent({
-        model: "gemini-2.0-flash",
-        contents: [{ role: "user", parts }],
+      const n8nResponse = await fetch(process.env.N8N_PARSE_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: originalname,
+          text: textContent,
+        }),
       });
 
-      const raw = response.text ?? "";
-      const cleaned = raw.replace(/^```json\s*/m, "").replace(/^```\s*/m, "").replace(/\s*```$/m, "").trim();
-      const parsed = JSON.parse(cleaned);
+      if (!n8nResponse.ok) {
+        const errorText = await n8nResponse.text();
+        console.error("n8n webhook error:", n8nResponse.status, errorText);
+        return res.status(502).json({ error: `n8n webhook returned ${n8nResponse.status}: ${errorText}` });
+      }
 
+      const parsed = await n8nResponse.json();
       res.json(parsed);
     } catch (error) {
       console.error("Parse error:", error);
@@ -151,6 +160,67 @@ Return only the JSON object with no markdown fences, no explanation.`;
     } catch (error) {
       console.error("Delete error:", error);
       res.status(500).json({ error: "Failed to delete document" });
+    }
+  });
+
+  // Miro API helper
+  async function miroPost(path: string, body: unknown) {
+    const boardId = process.env.MIRO_BOARD_ID;
+    const resp = await fetch(`https://api.miro.com/v2/boards/${boardId}${path}`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${process.env.MIRO_ACCESS_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      const errorText = await resp.text();
+      throw new Error(`Miro API ${resp.status}: ${errorText}`);
+    }
+    return resp.json();
+  }
+
+  app.post("/api/miro/export", async (req, res) => {
+    try {
+      if (!process.env.MIRO_ACCESS_TOKEN || !process.env.MIRO_BOARD_ID) {
+        return res.status(500).json({ error: "MIRO_ACCESS_TOKEN and MIRO_BOARD_ID must be configured" });
+      }
+
+      const { items, trigger, end } = req.body;
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: "Request body must include a non-empty items array" });
+      }
+
+      // Rebuild layout server-side
+      const tree = buildDiagramTree(items, trigger || "", end || "");
+      const layout = layoutDiagram(tree);
+
+      // Create shapes and capture Miro IDs
+      const shapePayloads = buildShapePayloads(layout);
+      const idMap = new Map<string, string>();
+
+      for (const { localId, payload } of shapePayloads) {
+        const result = await miroPost("/shapes", payload);
+        idMap.set(localId, result.id);
+      }
+
+      // Create connectors (non-fatal failures)
+      const connectorPayloads = buildConnectorPayloads(layout, idMap);
+      for (const payload of connectorPayloads) {
+        try {
+          await miroPost("/connectors", payload);
+        } catch (err) {
+          console.warn("Connector creation failed (non-fatal):", err);
+        }
+      }
+
+      const boardUrl = `https://miro.com/app/board/${process.env.MIRO_BOARD_ID}/`;
+      res.json({ success: true, boardUrl });
+    } catch (error: any) {
+      console.error("Miro export error:", error);
+      const status = error.message?.includes("Miro API 401") || error.message?.includes("Miro API 403") ? 502 : 500;
+      res.status(status).json({ error: error.message || "Failed to export to Miro" });
     }
   });
 
