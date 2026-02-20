@@ -30,7 +30,7 @@ interface Document {
   created_at: string;
 }
 
-const MAX_DEPTH = 3;
+const MAX_DEPTH = 4;
 
 function generateId() {
   return Math.random().toString(36).substr(2, 9);
@@ -42,6 +42,9 @@ interface FlowchartItem {
   action: string;
   actor: string;
   branches: FlowchartItem[][];
+  branchType?: 'yes' | 'no';       // condition: which path is indented
+  branchLabel?: 'yes' | 'no';      // sibling item: which path this represents
+  parentConditionId?: string;       // sibling item: links back to its condition
 }
 
 // ---------------------------------------------------------------------------
@@ -61,27 +64,51 @@ function StepList({ items, depth, onChange }: StepListProps) {
 
   const removeItem = (id: string) => {
     if (items.length === 1 && depth === 0) return;
-    onChange(items.filter(item => item.id !== id));
+    const itemToRemove = items.find(item => item.id === id);
+    if (!itemToRemove) return;
+
+    let newItems = items.filter(item => item.id !== id);
+
+    if (itemToRemove.branchLabel && itemToRemove.parentConditionId) {
+      // Removing a YES/NO sibling — clear the paired condition's branch
+      newItems = newItems.map(item =>
+        item.id === itemToRemove.parentConditionId
+          ? { ...item, branchType: undefined, branches: [] }
+          : item
+      );
+    } else if (itemToRemove.type === 'condition' && itemToRemove.branchType) {
+      // Removing a condition that has branches — remove its paired sibling too
+      newItems = newItems.filter(item => item.parentConditionId !== id);
+    }
+
+    onChange(newItems);
   };
 
   const updateItem = (id: string, field: 'action' | 'actor', value: string) => {
     onChange(items.map(item => item.id === id ? { ...item, [field]: value } : item));
   };
 
-  const addBranch = (id: string) => {
-    const newStep: FlowchartItem = { id: generateId(), type: 'step', action: '', actor: '', branches: [] };
-    onChange(items.map(item =>
-      item.id === id ? { ...item, branches: [...item.branches, [newStep]] } : item
-    ));
+  const addYesNoBranch = (conditionId: string, indentedBranch: 'yes' | 'no') => {
+    const siblingLabel: 'yes' | 'no' = indentedBranch === 'yes' ? 'no' : 'yes';
+    const branchStep: FlowchartItem = { id: generateId(), type: 'step', action: '', actor: '', branches: [] };
+    const siblingStep: FlowchartItem = {
+      id: generateId(), type: 'step', action: '', actor: '', branches: [],
+      branchLabel: siblingLabel,
+      parentConditionId: conditionId,
+    };
+    const updatedItems = items.map(item =>
+      item.id === conditionId
+        ? { ...item, branchType: indentedBranch, branches: [[branchStep]] }
+        : item
+    );
+    onChange([...updatedItems, siblingStep]);
   };
 
-  const updateBranch = (conditionId: string, branchIndex: number, branchItems: FlowchartItem[]) => {
+  const updateBranch = (conditionId: string, branchItems: FlowchartItem[]) => {
     onChange(items.map(item => {
       if (item.id !== conditionId) return item;
-      if (branchItems.length === 0) {
-        return { ...item, branches: item.branches.filter((_, i) => i !== branchIndex) };
-      }
-      return { ...item, branches: item.branches.map((b, i) => i === branchIndex ? branchItems : b) };
+      if (branchItems.length === 0) return { ...item, branchType: undefined, branches: [] };
+      return { ...item, branches: [branchItems] };
     }));
   };
 
@@ -90,6 +117,16 @@ function StepList({ items, depth, onChange }: StepListProps) {
       <AnimatePresence initial={false}>
         {items.map((item, index) => {
           const isCondition = item.type === 'condition';
+          const isYes = item.branchLabel === 'yes';
+          const isNo = item.branchLabel === 'no';
+
+          const inputBase = 'w-full px-4 py-2.5 border rounded-xl focus:outline-none focus:ring-2 transition-all text-sm';
+          const inputStyle = isYes
+            ? `${inputBase} bg-emerald-50 border-emerald-200 focus:ring-emerald-500/20 focus:border-emerald-500`
+            : isNo
+            ? `${inputBase} bg-red-50 border-red-200 focus:ring-red-500/20 focus:border-red-500`
+            : `${inputBase} bg-gray-50 border-gray-200 focus:ring-indigo-500/20 focus:border-indigo-500`;
+
           return (
             <motion.div
               key={item.id}
@@ -104,6 +141,14 @@ function StepList({ items, depth, onChange }: StepListProps) {
                 {isCondition ? (
                   <div className="w-6 h-6 shrink-0 flex items-center justify-center mt-2.5">
                     <div className="w-[18px] h-[18px] bg-amber-100 border-2 border-amber-400 rotate-45 rounded-sm" />
+                  </div>
+                ) : isYes || isNo ? (
+                  <div className="shrink-0 mt-2.5">
+                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${
+                      isYes ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-600'
+                    }`}>
+                      {isYes ? 'YES' : 'NO'}
+                    </span>
                   </div>
                 ) : (
                   <div className="w-6 h-6 shrink-0 bg-gray-100 text-gray-400 text-[10px] font-bold rounded-full flex items-center justify-center mt-2.5">
@@ -138,14 +183,14 @@ function StepList({ items, depth, onChange }: StepListProps) {
                       value={item.action}
                       onChange={e => updateItem(item.id, 'action', e.target.value)}
                       placeholder="What happens next?"
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all text-sm"
+                      className={inputStyle}
                     />
                     <input
                       type="text"
                       value={item.actor}
                       onChange={e => updateItem(item.id, 'actor', e.target.value)}
                       placeholder="Who performs this action?"
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all text-sm"
+                      className={inputStyle}
                     />
                   </div>
                 )}
@@ -162,29 +207,24 @@ function StepList({ items, depth, onChange }: StepListProps) {
                 </button>
               </div>
 
-              {/* Branches (conditions only) */}
-              {isCondition && (
-                <div className="ml-9 mt-2 space-y-2">
-                  {item.branches.map((branch, branchIndex) => (
-                    <div key={branchIndex} className="pl-4 border-l-2 border-amber-200">
-                      <StepList
-                        items={branch}
-                        depth={depth + 1}
-                        onChange={newItems => updateBranch(item.id, branchIndex, newItems)}
-                      />
-                    </div>
-                  ))}
-
-                  {depth < MAX_DEPTH && (
-                    <button
-                      type="button"
-                      onClick={() => addBranch(item.id)}
-                      className="flex items-center gap-1.5 text-xs font-semibold text-amber-600 hover:text-amber-700 transition-colors mt-1"
-                    >
-                      <GitBranch className="w-3.5 h-3.5" />
-                      Add Branch
-                    </button>
-                  )}
+              {/* Indented YES/NO branch */}
+              {isCondition && item.branches.length > 0 && (
+                <div className="ml-9 mt-2">
+                  <div className={`flex items-center gap-1 text-[10px] font-bold mb-1 ${
+                    item.branchType === 'yes' ? 'text-emerald-600' : 'text-red-500'
+                  }`}>
+                    <GitBranch className="w-3 h-3" />
+                    {item.branchType === 'yes' ? 'YES' : 'NO'}
+                  </div>
+                  <div className={`pl-4 border-l-2 ${
+                    item.branchType === 'yes' ? 'border-emerald-300' : 'border-red-300'
+                  }`}>
+                    <StepList
+                      items={item.branches[0]}
+                      depth={depth + 1}
+                      onChange={newItems => updateBranch(item.id, newItems)}
+                    />
+                  </div>
                 </div>
               )}
             </motion.div>
@@ -193,7 +233,7 @@ function StepList({ items, depth, onChange }: StepListProps) {
       </AnimatePresence>
 
       {/* Add buttons */}
-      <div className={`flex items-center gap-4 ${depth === 0 ? 'pl-9' : ''}`}>
+      <div className={`flex items-center gap-4 flex-wrap ${depth === 0 ? 'pl-9' : ''}`}>
         <button
           type="button"
           onClick={() => addItem('step')}
@@ -212,6 +252,32 @@ function StepList({ items, depth, onChange }: StepListProps) {
             Add Condition
           </button>
         )}
+        {(() => {
+          const lastItem = items[items.length - 1];
+          if (!lastItem || lastItem.type !== 'condition') return null;
+          if (lastItem.branches.length > 0) return null;
+          if (depth >= MAX_DEPTH) return null;
+          return (
+            <>
+              <button
+                type="button"
+                onClick={() => addYesNoBranch(lastItem.id, 'yes')}
+                className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 hover:text-emerald-700 transition-colors"
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                Add YES branch
+              </button>
+              <button
+                type="button"
+                onClick={() => addYesNoBranch(lastItem.id, 'no')}
+                className="flex items-center gap-1.5 text-xs font-semibold text-red-500 hover:text-red-600 transition-colors"
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                Add NO branch
+              </button>
+            </>
+          );
+        })()}
       </div>
     </div>
   );
